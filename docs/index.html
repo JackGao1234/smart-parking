@@ -395,37 +395,56 @@
     async function ensureCustomLotsResolved() {
       if (resolvedCustomLots || customLotsQueue.length === 0) return;
       resolvedCustomLots = true;
+      let added = false;
       await Promise.all(
         customLotsQueue.map(async (lot) => {
           if (Number.isFinite(lot.lat) && Number.isFinite(lot.lng)) {
             lotsMap.set(lot.id, lot);
+            added = true;
             return;
           }
           const geo = await geocodeQuery(lot.address);
           if (geo) {
             lotsMap.set(lot.id, { ...lot, lat: geo.lat, lng: geo.lng });
+            added = true;
           }
         })
       );
+      return added;
     }
 
     const queriedOsmAreas = new Set();
 
-    async function syncLiveParkingData(lat, lng, radius, destName) {
+    async function fetchOsmSupplement(lat, lng, radius) {
+      const areaKey = `${lat.toFixed(2)},${lng.toFixed(2)},${radius}`;
+      if (queriedOsmAreas.has(areaKey)) return false;
+      queriedOsmAreas.add(areaKey);
+      const beforeSize = lotsMap.size;
+      const addedFromOverpass = await fetchOverpassParkingPois(lat, lng, radius);
+      if (!addedFromOverpass) {
+        await fetchNominatimParkingPois(lat, lng, radius);
+      }
+      return lotsMap.size > beforeSize;
+    }
+
+    async function syncLiveParkingData(lat, lng, radius) {
       if (preloadPromise) await preloadPromise;
       else await loadGitHubSyncedData();
 
-      await ensureCustomLotsResolved();
-      await refreshDirectLiveData(lat, lng);
-
-      // Always supplement with real-world OpenStreetMap parking POIs (Overpass API first, Nominatim fallback)
-      const areaKey = `${lat.toFixed(2)},${lng.toFixed(2)},${radius}`;
-      if (!queriedOsmAreas.has(areaKey)) {
-        queriedOsmAreas.add(areaKey);
-        const addedFromOverpass = await fetchOverpassParkingPois(lat, lng, radius);
-        if (!addedFromOverpass) {
-          await fetchNominatimParkingPois(lat, lng, radius);
+      // Add custom lots with known coordinates immediately; resolve address-only ones in background
+      for (const lot of customLotsQueue) {
+        if (Number.isFinite(lot.lat) && Number.isFinite(lot.lng)) {
+          lotsMap.set(lot.id, lot);
         }
+      }
+
+      const existing = Array.from(lotsMap.values()).filter(l => calcDist(lat, lng, l.lat, l.lng) <= radius);
+      if (existing.length === 0) {
+        await Promise.all([
+          ensureCustomLotsResolved(),
+          refreshDirectLiveData(lat, lng),
+          fetchOsmSupplement(lat, lng, radius)
+        ]);
       }
     }
 
@@ -448,17 +467,25 @@
 
     async function refreshDirectLiveData(lat, lng) {
       const jobs = [];
+      let updated = false;
       if (lat >= 24.9 && lat <= 25.3 && lng >= 121.4 && lng <= 121.7) {
         jobs.push(fetchDirect('taipei', TAIPEI_AVAIL_URL).then(xml => {
-          if (xml) mergeTaipeiAvailability(lotsMap, parseTaipeiAvailability(xml));
+          if (xml) {
+            mergeTaipeiAvailability(lotsMap, parseTaipeiAvailability(xml));
+            updated = true;
+          }
         }));
       }
       if (lat >= 23.9 && lat <= 24.5 && lng >= 120.4 && lng <= 121.5) {
         jobs.push(fetchDirect('taichung', TAICHUNG_LIVE_URL).then(json => {
-          if (json) mergeTaichungLights(lotsMap, JSON.parse(json), new Date().toISOString());
+          if (json) {
+            mergeTaichungLights(lotsMap, JSON.parse(json), new Date().toISOString());
+            updated = true;
+          }
         }));
       }
       await Promise.allSettled(jobs);
+      return updated;
     }
 
     async function fetchOverpassParkingPois(lat, lng, radius) {
@@ -544,29 +571,9 @@
       } catch {}
     }
 
-    async function performSearch() {
-      if (!lastSearchMode) return;
-      const radius = Number(document.getElementById('radius-select').value);
-      const onlyAvailable = document.getElementById('only-available-toggle').checked;
-      const resultsContainer = document.getElementById('results-container');
+    let searchGeneration = 0;
 
-      document.getElementById('sequential-panel').innerHTML = '';
-      resultsContainer.innerHTML = `<div class="empty-state">🔍 查詢周邊停車場與路邊車格中...</div>`;
-
-      let dest = null;
-      if (lastSearchMode.type === 'coords') {
-        dest = { lat: lastSearchMode.lat, lng: lastSearchMode.lng, name: lastSearchMode.name };
-      } else {
-        dest = await geocodeQuery(lastSearchMode.query);
-      }
-
-      if (!dest) {
-        resultsContainer.innerHTML = `<div class="empty-state">⚠️ 找不到該地址座標，請輸入更完整的地址或路名</div>`;
-        return;
-      }
-
-      await syncLiveParkingData(dest.lat, dest.lng, radius, dest.name);
-
+    function computeAndRenderResults(dest, radius, onlyAvailable) {
       const priority = { AVAILABLE: 1, LIMITED: 2, UNKNOWN: 3, FULL: 4 };
       const getSourceRank = lot => {
         const tag = lot.sourceTag || '';
@@ -618,6 +625,46 @@
 
       renderSequentialPanel();
       renderLots();
+    }
+
+    async function performSearch() {
+      if (!lastSearchMode) return;
+      const myGen = ++searchGeneration;
+      const radius = Number(document.getElementById('radius-select').value);
+      const onlyAvailable = document.getElementById('only-available-toggle').checked;
+      const resultsContainer = document.getElementById('results-container');
+
+      document.getElementById('sequential-panel').innerHTML = '';
+      resultsContainer.innerHTML = `<div class="empty-state">🔍 查詢周邊停車場與路邊車格中...</div>`;
+
+      let dest = null;
+      if (lastSearchMode.type === 'coords') {
+        dest = { lat: lastSearchMode.lat, lng: lastSearchMode.lng, name: lastSearchMode.name };
+      } else {
+        dest = await geocodeQuery(lastSearchMode.query);
+      }
+      if (myGen !== searchGeneration) return;
+
+      if (!dest) {
+        resultsContainer.innerHTML = `<div class="empty-state">⚠️ 找不到該地址座標，請輸入更完整的地址或路名</div>`;
+        return;
+      }
+
+      await syncLiveParkingData(dest.lat, dest.lng, radius);
+      if (myGen !== searchGeneration) return;
+
+      computeAndRenderResults(dest, radius, onlyAvailable);
+
+      // Non-blocking background supplement for custom address lots, live Taipei/Taichung refresh & OSM POIs
+      Promise.all([
+        ensureCustomLotsResolved(),
+        refreshDirectLiveData(dest.lat, dest.lng),
+        fetchOsmSupplement(dest.lat, dest.lng, radius)
+      ]).then(([customAdded, liveUpdated, osmAdded]) => {
+        if ((customAdded || liveUpdated || osmAdded) && myGen === searchGeneration) {
+          computeAndRenderResults(dest, radius, onlyAvailable);
+        }
+      });
     }
 
     function renderSequentialPanel() {
