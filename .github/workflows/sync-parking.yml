@@ -29,7 +29,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: Fetch live parking data into build artifact (no repo commit!)
         run: node scripts/sync-live-parking.mjs

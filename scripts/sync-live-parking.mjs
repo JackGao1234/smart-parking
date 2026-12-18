@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import {
   TAICHUNG_LIVE_URL,
   TAIPEI_AVAIL_URL,
@@ -19,19 +20,127 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DATA_DIR = path.join(ROOT_DIR, 'docs', 'data');
 
-async function fetchText(url, timeoutMs = 15000, attempts = 3) {
+/**
+ * 從 ZIP Buffer 取出第一個符合副檔名的檔案內容（純 UTF-8 文字）。
+ * 改讀 Central Directory 裡的壓縮大小，避免串流 ZIP（含 data descriptor）在 local header 填 0 時解不開。
+ */
+export function extractZipEntryText(buf, ext = '') {
+  if (!Buffer.isBuffer(buf) || buf.length < 22) {
+    throw new Error('不是有效的 ZIP 檔案（長度不足）');
+  }
+  const minEocd = Math.max(0, buf.length - 65557);
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= minEocd; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error('不是有效的 ZIP 檔案（找不到結尾標記）');
+
+  const entryCount = buf.readUInt16LE(eocd + 10);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  const wantedExt = ext.toLowerCase();
+
+  let pos = cdOffset;
+  let chosen = null;
+  for (let i = 0; i < entryCount; i++) {
+    if (pos + 46 > buf.length || buf.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error('ZIP 目錄區格式異常');
+    }
+    const method = buf.readUInt16LE(pos + 10);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localHeaderOffset = buf.readUInt32LE(pos + 42);
+    const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    if (name.endsWith('/') || name.startsWith('__MACOSX/')) continue;
+    if (!wantedExt || name.toLowerCase().endsWith(wantedExt)) {
+      chosen = { name, method, compSize, localHeaderOffset };
+      break;
+    }
+  }
+
+  if (!chosen) {
+    throw new Error(`ZIP 內找不到符合的檔案${wantedExt ? ` (${wantedExt})` : ''}`);
+  }
+  const lh = chosen.localHeaderOffset;
+  if (lh + 30 > buf.length || buf.readUInt32LE(lh) !== 0x04034b50) {
+    throw new Error('ZIP 檔案標頭格式異常');
+  }
+  const localNameLen = buf.readUInt16LE(lh + 26);
+  const localExtraLen = buf.readUInt16LE(lh + 28);
+  const dataStart = lh + 30 + localNameLen + localExtraLen;
+  if (dataStart + chosen.compSize > buf.length) {
+    throw new Error('ZIP 檔案資料長度超出範圍');
+  }
+
+  const compressed = buf.subarray(dataStart, dataStart + chosen.compSize);
+  if (chosen.method === 0) return compressed.toString('utf8');
+  if (chosen.method === 8) return zlib.inflateRawSync(compressed).toString('utf8');
+  throw new Error(`不支援的 ZIP 壓縮方式：${chosen.method}`);
+}
+
+export async function fetchText(
+  url,
+  timeoutMs = 15000,
+  attempts = 3,
+  { validate = (t) => t.trim().length > 0, fetchImpl = fetch, retryDelayMs = 2000 } = {}
+) {
   let lastError;
   for (let i = 0; i < attempts; i++) {
-    if (i > 0) await new Promise((r) => setTimeout(r, 2000 * i));
+    if (i > 0 && retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs * i));
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-      if (res.ok) return await res.text();
-      lastError = new Error(`HTTP ${res.status}`);
+      const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) {
+        lastError = new Error(`HTTP ${res.status}`);
+        continue;
+      }
+      const text = await res.text();
+      if (validate(text)) return text;
+      lastError = new Error('回應內容為空或不完整');
     } catch (e) {
       lastError = e;
     }
   }
-  throw new Error(`${url}: ${lastError?.message} ${lastError?.cause?.code ?? ''}`);
+  throw new Error(`${url}: ${lastError?.message} ${lastError?.cause?.code ?? ''}`.trim());
+}
+
+function isValidJsonArray(text, { allowEmpty = false } = {}) {
+  try {
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) && (allowEmpty || parsed.length > 0);
+  } catch {
+    return false;
+  }
+}
+
+async function fetchBuffer(
+  url,
+  timeoutMs = 20000,
+  attempts = 3,
+  { validate = (b) => b.length > 0, fetchImpl = fetch, retryDelayMs = 2000 } = {}
+) {
+  let lastError;
+  for (let i = 0; i < attempts; i++) {
+    if (i > 0 && retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs * i));
+    try {
+      const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) {
+        lastError = new Error(`HTTP ${res.status}`);
+        continue;
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > 0 && validate(buf)) return buf;
+      lastError = new Error('回應檔案為空或不完整');
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw new Error(`${url}: ${lastError?.message} ${lastError?.cause?.code ?? ''}`.trim());
 }
 
 const PREVIOUS_SNAPSHOT_URL = 'https://jackgao1234.github.io/smart-parking/data/live-parking.json';
@@ -109,8 +218,8 @@ function twd97ToWgs84(x, y) {
 
 async function fetchTaipeiOffStreet() {
   const [descXml, availXml] = await Promise.all([
-    fetchText(TAIPEI_DESC_URL, 30000),
-    fetchText(TAIPEI_AVAIL_URL, 30000)
+    fetchText(TAIPEI_DESC_URL, 30000, 3, { validate: (t) => t.includes('</PARK>') }),
+    fetchText(TAIPEI_AVAIL_URL, 30000, 3, { validate: (t) => t.includes('</PARK>') })
   ]);
   const { updatedAt, spaces } = parseTaipeiAvailability(availXml);
   console.log(`Taipei vacancy official time: ${updatedAt}`);
@@ -148,7 +257,10 @@ async function fetchNewTaipeiOffStreet() {
   for (let page = 0; page < 3; page++) {
     const rows = JSON.parse(
       await fetchText(
-        `https://data.ntpc.gov.tw/api/datasets/b1464ef0-9c7c-4a6f-abf7-6bdf32847e68/json?page=${page}&size=1000`
+        `https://data.ntpc.gov.tw/api/datasets/b1464ef0-9c7c-4a6f-abf7-6bdf32847e68/json?page=${page}&size=1000`,
+        15000,
+        3,
+        { validate: (t) => isValidJsonArray(t, { allowEmpty: page > 0 }) }
       )
     );
     if (!Array.isArray(rows) || rows.length === 0) break;
@@ -181,7 +293,9 @@ async function fetchNewTaipeiOffStreet() {
 }
 
 async function fetchTaoyuanOffStreet() {
-  const rows = JSON.parse(await fetchText(TAOYUAN_URL));
+  const rows = JSON.parse(
+    await fetchText(TAOYUAN_URL, 15000, 3, { validate: (t) => isValidJsonArray(t) })
+  );
   return parseTaoyuanLots(rows).map((p) => ({
     id: `tycg-${p.id}`,
     name: p.name,
@@ -198,7 +312,9 @@ async function fetchTaoyuanOffStreet() {
 async function fetchTaipeiRoadside(offStreetLots) {
   const xml = await fetchText(
     'https://tcgbusfs.blob.core.windows.net/blobtcmsv/TCMSV_roadquery.xml',
-    40000
+    40000,
+    3,
+    { validate: (t) => t.includes('</ROAD>') }
   );
   const now = Date.now();
   const newest = [...xml.matchAll(/<data_Dt>(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})<\/data_Dt>/g)]
@@ -312,13 +428,85 @@ function parseCsvRows(text) {
   return rows;
 }
 
+const TAICHUNG_OPENDATA_ZIP_BASE =
+  'https://opendata.taichung.gov.tw/api/v1/dataset.all.resource.download?pid=';
+const TAICHUNG_LEGACY_BASE =
+  'https://newdatacenter.taichung.gov.tw/api/v1/no-auth/resource.download?rid=';
+
+const TAICHUNG_RESOURCES = {
+  live: {
+    pid: '0e5f8d89-1392-4375-8ba3-a9b95789aeac',
+    fallbackUrl: TAICHUNG_LIVE_URL,
+    ext: '.json'
+  },
+  coord: {
+    pid: '39f87539-c998-4990-b388-abdba8bf1a69',
+    fallbackUrl: `${TAICHUNG_LEGACY_BASE}c047b32f-b57a-459c-abd4-5969885c60a6`,
+    ext: '.csv'
+  },
+  pub: {
+    pid: '1b4af30d-96a4-4f0d-9065-121c98c39244',
+    fallbackUrl: `${TAICHUNG_LEGACY_BASE}098d6e7d-9615-4f78-be30-d902436c9a02`,
+    ext: '.csv'
+  },
+  priv: {
+    pid: '7d640d2c-65ce-4d5f-b003-9cd3af98477e',
+    fallbackUrl: `${TAICHUNG_LEGACY_BASE}6e343cff-5508-47e2-8534-f34421b1e16b`,
+    ext: '.csv'
+  }
+};
+
+/**
+ * newdatacenter.taichung.gov.tw 自 2026-12-08 起對 GitHub Actions 持續連線逾時，
+ * 改以同一開放資料平臺 opendata.taichung.gov.tw 的資料集 ZIP 下載為主，失敗時再回退舊網址。
+ */
+export async function fetchTaichungResource(
+  { pid, fallbackUrl, ext },
+  { fetchImpl = fetch, retryDelayMs = 2000 } = {}
+) {
+  const validateText =
+    ext === '.json'
+      ? (t) => isValidJsonArray(t)
+      : (t) => t.trim().split(/\r?\n/).length > 1;
+
+  const zipUrl = `${TAICHUNG_OPENDATA_ZIP_BASE}${pid}`;
+  try {
+    let extracted = '';
+    await fetchBuffer(zipUrl, 20000, 3, {
+      fetchImpl,
+      retryDelayMs,
+      validate: (buf) => {
+        try {
+          const text = extractZipEntryText(buf, ext);
+          if (!validateText(text)) return false;
+          extracted = text;
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    });
+    return extracted;
+  } catch (primaryErr) {
+    console.warn(`::warning::台中 opendata ZIP 抓取失敗 (${pid})，嘗試舊網址：${primaryErr.message}`);
+    try {
+      return await fetchText(fallbackUrl, 8000, 1, {
+        validate: validateText,
+        fetchImpl,
+        retryDelayMs
+      });
+    } catch (fallbackErr) {
+      throw new Error(`主來源失敗 (${primaryErr.message})；備援失敗 (${fallbackErr.message})`);
+    }
+  }
+}
+
 async function fetchTaichungOffStreet() {
-  const base = 'https://newdatacenter.taichung.gov.tw/api/v1/no-auth/resource.download?rid=';
   const [liveText, coordText, pubText, privText] = await Promise.all([
-    fetchText(TAICHUNG_LIVE_URL),
-    fetchText(`${base}c047b32f-b57a-459c-abd4-5969885c60a6`),
-    fetchText(`${base}098d6e7d-9615-4f78-be30-d902436c9a02`),
-    fetchText(`${base}6e343cff-5508-47e2-8534-f34421b1e16b`)
+    fetchTaichungResource(TAICHUNG_RESOURCES.live),
+    fetchTaichungResource(TAICHUNG_RESOURCES.coord),
+    fetchTaichungResource(TAICHUNG_RESOURCES.pub),
+    fetchTaichungResource(TAICHUNG_RESOURCES.priv)
   ]);
 
   const coordMap = new Map();
@@ -529,4 +717,9 @@ async function main() {
   );
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main().catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  });
+}
